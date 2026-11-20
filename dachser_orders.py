@@ -1,6 +1,7 @@
 import argparse
 from collections import Counter
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 from pathlib import Path
 import re
@@ -261,8 +262,23 @@ def select_collection_date(page, control, value):
     raise ValueError("未到达目标月份")
 
 
+def whole_kg(value):
+    try:
+        weight = Decimal(value.strip().replace(",", "."))
+        if not weight.is_finite() or weight <= 0:
+            raise ValueError("重量必须是正数")
+        rounded = weight.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if rounded == 0:
+            raise ValueError("重量四舍五入后为 0 kg，请人工核对")
+        return str(rounded)
+    except InvalidOperation as error:
+        raise ValueError("重量不是有效的公斤数") from error
+
+
 def set_field(page, scope, field, value):
     control = find_control(scope, field)
+    if field == "weight":
+        value = whole_kg(value)
     if field == "collection date":
         select_collection_date(page, control, value)
         return
@@ -304,7 +320,7 @@ def set_field(page, scope, field, value):
             value = datetime.strptime(value, "%d.%m.%Y").date().isoformat()
     control.fill(value)
     control.press("Tab")
-    if field in {"length", "goods value"}:
+    if field in {"length", "goods value", "weight"}:
         actual = re.sub(r"[\s\u00a0]", "", control.input_value())
         formats = (
             (r"\d+(?:\.\d+)?", actual),
@@ -324,6 +340,11 @@ def confirm_field(field, value, filled):
     accepted = False
     label = FIELDS[field].split("|")[0]
     message = f"{label}\nExcel 值：{value}"
+    if field == "weight":
+        try:
+            message += f" → 填写 {whole_kg(value)} kg"
+        except ValueError:
+            message += " → 请人工核对重量"
     if field == "country" and value.casefold() in COUNTRY_NAMES:
         message += f" → {COUNTRY_NAMES[value.casefold()][0]}"
     message += "\n\n请核对网页上的填写结果。" if filled else "\n\n自动填写未完成。可在网页手动填写后确认。"
@@ -379,7 +400,14 @@ def fill_fields(page, scope, values, fields, step_review):
                 continue
             print(f"请在网页填写 {FIELDS[field].split('|')[0]} = {values[field]}。")
             print(f"定位或填写未完成（{type(error).__name__}）。")
-            review_notice(f"请在网页手动填写 {FIELDS[field].split('|')[0]} = {values[field]}，然后点「确定」。")
+            manual_value = values[field]
+            if field == "weight":
+                try:
+                    manual_value = f"{whole_kg(manual_value)} kg"
+                except ValueError:
+                    review_notice("请核对重量并在网页填写正确的整数公斤，然后点「确定」。")
+                    continue
+            review_notice(f"请在网页手动填写 {FIELDS[field].split('|')[0]} = {manual_value}，然后点「确定」。")
         if step_review:
             confirm_field(field, values[field], filled)
 
