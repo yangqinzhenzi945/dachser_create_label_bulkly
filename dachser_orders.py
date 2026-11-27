@@ -1,7 +1,7 @@
 import argparse
 from collections import Counter
-from datetime import date, datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 import json
 from pathlib import Path
 import re
@@ -42,11 +42,13 @@ FIELDS = {
 OPTIONS = {
     "de": r"DE|(?:Germany|Deutschland)(?:\s*\(DE\))?|DE\s*[-–]\s*(?:Germany|Deutschland)",
     "pl": r"PL|(?:Poland|Polen)(?:\s*\(PL\))?|PL\s*[-–]\s*(?:Poland|Polen)",
+    "es": r"ES|(?:Spain|España|Spanien)(?:\s*\(ES\))?|ES\s*[-–]\s*(?:Spain|España|Spanien)",
     "box": r"Box|Box\s*\([^)]*\)",
     "dap": r"DAP(?:\s*[-–:].+|\s*\(.+\))?",
 }
 CHOICES = {"country", "packaging", "product", "delivery option", "incoterms"}
-COUNTRY_NAMES = {"de": ("Germany", "Deutschland"), "pl": ("Poland", "Polen")}
+COUNTRY_NAMES = {"de": ("Germany", "Deutschland"), "pl": ("Poland", "Polen"),
+                 "es": ("Spain", "España", "Spanien")}
 MONTHS = (
     "January|Januar", "February|Februar", "March|März", "April", "May|Mai",
     "June|Juni", "July|Juli", "August", "September", "October|Oktober",
@@ -54,6 +56,18 @@ MONTHS = (
 )
 STATUS_HEADER = "处理状态"
 SUCCESS = "已成功"
+COLLECTION_TIMES = ("from", "to")
+TARGOFLEX_SKIPPED_FIELDS = {"delivery option", "contact name", "phone number"}
+DANGEROUS_GOODS_FIELDS = {
+    "no. of packages", "un number", "dangerous goods packaging", "gross mass",
+    "environmentally hazardous",
+}
+
+
+def order_fields(values):
+    if values["product"].casefold() == "targoflex":
+        return [field for field in FIELDS if field not in TARGOFLEX_SKIPPED_FIELDS]
+    return list(FIELDS)
 
 
 def cell_text(cell, field):
@@ -62,6 +76,8 @@ def cell_text(cell, field):
         return ""
     if isinstance(value, (date, datetime)):
         return value.strftime("%d.%m.%Y")
+    if isinstance(value, time):
+        return value.isoformat()
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if field in {"postcode", "phone number", "order references"}:
             if re.fullmatch("0+", cell.number_format):
@@ -88,6 +104,41 @@ def read_orders(path, sheet_name):
             if not any(cell.value is not None for cell in row):
                 continue
             values = {field: cell_text(row[headers.index(field)], field) for field in FIELDS}
+            dangerous = {field: cell_text(row[index], field)
+                         for index, field in enumerate(headers) if field in DANGEROUS_GOODS_FIELDS}
+            if any(dangerous.values()):
+                if any(not dangerous.get(field) for field in DANGEROUS_GOODS_FIELDS):
+                    raise ValueError(f"Excel 第 {number} 行的危险品资料不完整")
+                if not re.fullmatch(r"\d{4}", dangerous["un number"]):
+                    raise ValueError(f"Excel 第 {number} 行的 UN number 需要四位数字")
+                if not re.fullmatch(r"[1-9]\d*", dangerous["no. of packages"]):
+                    raise ValueError(f"Excel 第 {number} 行的危险品件数无效")
+                if dangerous["environmentally hazardous"].casefold() not in {"yes", "no"}:
+                    raise ValueError(f"Excel 第 {number} 行的 Environmentally hazardous 需要 Yes 或 No")
+                try:
+                    mass = Decimal(dangerous["gross mass"].replace(",", "."))
+                    if not mass.is_finite() or mass <= 0:
+                        raise InvalidOperation
+                except InvalidOperation as error:
+                    raise ValueError(f"Excel 第 {number} 行的危险品毛重无效") from error
+                dangerous["gross mass"] = format(mass.to_integral_value(rounding=ROUND_CEILING), "f")
+                values.update(dangerous)
+            for field in COLLECTION_TIMES:
+                if field in headers:
+                    value = cell_text(row[headers.index(field)], field)
+                    if value:
+                        try:
+                            parsed = time.fromisoformat(value)
+                            if parsed.second or parsed.microsecond or parsed.tzinfo:
+                                raise ValueError
+                            values[field] = parsed.strftime("%H:%M")
+                        except ValueError as error:
+                            raise ValueError(f"Excel 第 {number} 行 {field} 不是有效的小时和分钟") from error
+            if any(field in values for field in COLLECTION_TIMES):
+                if not all(field in values for field in COLLECTION_TIMES):
+                    raise ValueError(f"Excel 第 {number} 行需要同时提供 from 和 to")
+                if not values["collection date"] or values["from"] >= values["to"]:
+                    raise ValueError(f"Excel 第 {number} 行需要取货日期，且 from 必须早于 to")
             required = list(FIELDS)[:12] + ["order references"]
             empty = [FIELDS[field].split("|")[0] for field in required if not values[field]]
             if empty:
@@ -300,7 +351,10 @@ def set_field(page, scope, field, value):
             if identifier:
                 page.wait_for_function("(id) => { const input = document.getElementById(id); return input && !input.disabled; }",
                                        arg=identifier, timeout=8000)
-        trigger.click()
+        if field == "packaging" and control.evaluate("(el) => el.tagName === 'INPUT' && !el.readOnly"):
+            control.fill(value)
+        else:
+            trigger.click()
         if field == "incoterms":
             pattern = re.compile(rf"^\s*{re.escape(value)}(?:\s*[-–:].*)?$", re.I)
         option = shown_option(page, pattern)
@@ -395,6 +449,9 @@ def fill_fields(page, scope, values, fields, step_review):
         except (Error, ValueError) as error:
             filled = False
             print(f"{FIELDS[field].split('|')[0]} 自动填写失败：{error}", flush=True)
+            if getattr(page, "dachser_guided_preview", False):
+                guide_preview(page, field, f"请在网页演示怎么填写 {FIELDS[field].split('|')[0]}。演示完成后点「确定」，脚本会记录点击并继续预览。")
+                continue
             if step_review:
                 confirm_field(field, values[field], filled)
                 continue
@@ -410,6 +467,32 @@ def fill_fields(page, scope, values, fields, step_review):
             review_notice(f"请在网页手动填写 {FIELDS[field].split('|')[0]} = {manual_value}，然后点「确定」。")
         if step_review:
             confirm_field(field, values[field], filled)
+
+
+def guide_preview(page, field, message):
+    page.evaluate("""() => {
+        window.dachserGuideClicks = [];
+        if (window.dachserGuideInstalled) return;
+        window.dachserGuideInstalled = true;
+        document.addEventListener('click', event => {
+            const el = event.target.closest('input, button, [role=option], [role=radio], tr, label');
+            if (!el || window.dachserGuideClicks.length >= 40) return;
+            const row = el.closest('tr');
+            window.dachserGuideClicks.push({
+                tag: el.tagName, type: el.getAttribute('type'), role: el.getAttribute('role'),
+                label: el.getAttribute('aria-label'), id: el.id,
+                option: el.matches('[role=option]') ? el.innerText.trim() : null,
+                row: row ? row.innerText.trim().slice(0, 400) : null
+            });
+        }, true);
+    }""")
+    review_notice(message + "\n点右上角关闭可结束整票预览。")
+    clicks = page.evaluate("() => window.dachserGuideClicks")
+    print(f"演示记录 {field}: {json.dumps(clicks, ensure_ascii=False)}", flush=True)
+    if not clicks:
+        review_notice("这一步还没记录到网页点击。请先在 Edge 演示，再点「确定」。")
+        clicks = page.evaluate("() => window.dachserGuideClicks")
+        print(f"补充演示记录 {field}: {json.dumps(clicks, ensure_ascii=False)}", flush=True)
 
 
 def order_form(page):
@@ -471,18 +554,30 @@ def inspect_controls(page, output):
     review_notice("已采集控件结构。点击「确定」结束诊断。")
 
 
-def inspect_two_fields(page, output):
+def inspect_two_fields(page, output, collection_window=False, custom_stages=None):
     page.evaluate("""() => {
         window.dachserFieldFocus = null;
         document.addEventListener('focusin', event => {
             if (event.target.matches('input, textarea')) window.dachserFieldFocus = event.target;
         }, true);
+        if (window.dachserCollectionWindow) {
+            document.addEventListener('click', event => {
+                const control = event.target.closest('input, button, label, [role=radio], [role=combobox], [role=option]');
+                if (control) window.dachserFieldFocus = control;
+            }, true);
+        }
     }""")
     snapshots = {}
-    for field, message in (
+    stages = (
         ("goods value", "请在网页展开货值区域，点一下 Goods value 的金额输入框，然后回到此弹窗点「确定」。"),
         ("phone number", "请在网页完成必要的地址、日期和产品选择，再选 Phone delivery booking。电话号码框出现后，点一下该输入框，然后回到此弹窗点「确定」。"),
-    ):
+    )
+    if collection_window:
+        stages = (
+            ("from", "请演示 O 列 from 的填写过程。完成后再点一下对应控件，然后回这里点「确定」。"),
+            ("to", "请演示 P 列 to 的填写过程。完成后再点一下对应控件，然后回这里点「确定」。"),
+        )
+    for field, message in custom_stages or stages:
         while True:
             page.evaluate("() => { window.dachserFieldFocus = null; }")
             review_notice(message)
@@ -513,7 +608,7 @@ def inspect_two_fields(page, output):
         snapshots[field] = result
         output.write_text(json.dumps(snapshots, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"已记录控件：{field}", flush=True)
-    review_notice("货值和电话号码控件均已记录。点「确定」结束。")
+    review_notice("两列对应的控件均已记录。点「确定」结束。")
 
 
 def open_order(page, step_review):
@@ -537,8 +632,7 @@ def open_order(page, step_review):
     return save
 
 
-def fill_order(page, values, step_review):
-    save = open_order(page, step_review)
+def fill_consignee(page, values, step_review):
     dialogs = page.get_by_role("dialog").filter(visible=True)
     initial_dialogs = dialogs.count()
     new_address = page.get_by_role("button", name="New address", exact=True).filter(visible=True)
@@ -560,9 +654,23 @@ def fill_order(page, values, step_review):
             dialogs.nth(initial_dialogs).wait_for(state="hidden", timeout=1500)
         except Error:
             continue_notice("请在网页确认收货地址并返回订单表单。", step_review)
-    remaining = list(FIELDS)[5:]
+
+
+def fill_order(page, values, step_review):
+    save = open_order(page, step_review)
+    fill_consignee(page, values, step_review)
+    remaining = order_fields(values)[5:]
     cutoff = remaining.index("goods value") + 1
-    fill_fields(page, page, values, remaining[:cutoff], step_review)
+    goods_index = remaining.index("nature of goods") + 1
+    fill_fields(page, page, values, remaining[:goods_index], step_review)
+    if "un number" in values:
+        try:
+            fill_dangerous_goods(page, values)
+        except (Error, ValueError) as error:
+            print(f"危险品自动填写未通过：{error}", flush=True)
+            review_notice("危险品字段未能核对，本票尚未保存。可查看当前表单，点「确定」结束。")
+            raise
+    fill_fields(page, page, values, remaining[goods_index:cutoff], step_review)
     if values["goods value"]:
         try:
             select_currency(page)
@@ -572,8 +680,164 @@ def fill_order(page, values, step_review):
         else:
             if step_review:
                 review_notice("已自动选择 EUR。请核对网页显示后点「确定」。")
-    fill_fields(page, page, values, remaining[cutoff:], step_review)
+    date_index = remaining.index("collection date")
+    fill_fields(page, page, values, remaining[cutoff:date_index + 1], step_review)
+    if "from" in values:
+        fill_collection_times(page, values)
+    fill_fields(page, page, values, remaining[date_index + 1:], step_review)
     return save
+
+
+def fill_dangerous_goods(page, values):
+    try:
+        select_un_number(page, values["un number"])
+    except (Error, ValueError) as error:
+        print(f"UN number 自动选择失败：{error}", flush=True)
+        message = f"请在危险品查找窗口搜索 {values['un number']}，核对结果，点正确行的圆钮，再点 Select。回到订单表单后点「确定」。"
+        if getattr(page, "dachser_guided_preview", False):
+            guide_preview(page, "UN number", message)
+        else:
+            review_notice(message)
+        page.get_by_placeholder("UN number", exact=True).filter(visible=True).wait_for(state="hidden")
+    for field in ("no. of packages", "dangerous goods packaging", "gross mass"):
+        try:
+            fill_dangerous_goods_field(page, field, values[field])
+        except (Error, ValueError) as error:
+            if not getattr(page, "dachser_guided_preview", False):
+                raise
+            print(f"{field} 自动填写失败：{error}", flush=True)
+            guide_preview(page, field, f"请在危险品行演示 {field} 怎么填写或选择，完成后回弹窗点「确定」。")
+    yes_no = values["environmentally hazardous"].capitalize()
+    try:
+        select_environmental_hazard(page, yes_no)
+    except (Error, ValueError):
+        if not getattr(page, "dachser_guided_preview", False):
+            raise
+        guide_preview(page, "environmentally hazardous", f"请在危险品行的 Environmentally hazardous 选择 {yes_no}，完成后回弹窗点「确定」。")
+    print(f"危险品预览步骤结束：UN {values['un number']}，{yes_no}", flush=True)
+
+
+def select_un_number(page, value):
+    page.get_by_role("button", name="Add dangerous goods", exact=True).filter(visible=True).click()
+    page.get_by_role("button", name="UN number", exact=True).filter(visible=True).click()
+    page.get_by_placeholder("UN number", exact=True).filter(visible=True).fill(value)
+    rows = page.locator("tr:not(:has(tr))").filter(
+        has_text=re.compile(rf"^\s*{re.escape(value)}\b"), visible=True)
+    if value == "3480":
+        rows = rows.filter(has_text=re.compile(r"Cell\s*>\s*20Wh,\s*Battery\s*>\s*100Wh", re.I))
+        target = page.locator('xpath=//*[@id="table-wrapper"]/table/tbody/tr[2]/td[1]/div/div[1]/div/div/div/div/div/i/svg')
+        target_row = target.locator("xpath=ancestor::tr[1]").and_(rows)
+        rows.first.wait_for(state="visible", timeout=5000)
+        if target_row.count() == 1:
+            target.click()
+            if not target_row.locator('input[type="radio"]').is_checked():
+                raise ValueError("UN 3480 的结果行未被选中")
+        else:
+            rows.locator('input[type="radio"]').filter(visible=True).check()
+    else:
+        rows.locator('input[type="radio"], input[type="checkbox"]').filter(visible=True).check()
+    page.get_by_role("button", name="Select", exact=True).filter(visible=True).click()
+
+
+def fill_dangerous_goods_field(page, field, value):
+        label = page.locator("label[for]").filter(
+            has_text=re.compile(rf"^\s*{re.escape(field)}\s*\*?\s*$", re.I), visible=True)
+        identifier = label.get_attribute("for")
+        control = page.locator(f'input[id={json.dumps(identifier)}]').filter(visible=True)
+        if field == "dangerous goods packaging":
+            option = "Carton" if value.casefold() == "box" else value
+            control.fill(option)
+            shown_option(page, re.compile(rf"^\s*{re.escape(option)}\s*$", re.I)).click()
+            expect_value(control, re.compile(rf"^\s*{re.escape(option)}\s*$", re.I), field)
+        else:
+            control.fill(value)
+            control.press("Tab")
+            actual = control.input_value().strip()
+            if not re.fullmatch(r"\d+(?:[.,]\d+)?", actual) or Decimal(actual.replace(",", ".")) != Decimal(value):
+                raise ValueError(f"网页未保留危险品字段 {field} 的值")
+
+
+def select_environmental_hazard(page, yes_no):
+    group = page.get_by_text(re.compile(r"^\s*Environmentally hazardous\s*\*?\s*$", re.I)).filter(visible=True)
+    for depth in range(1, 5):
+        radio = group.locator("xpath=" + "/".join([".."] * depth)).get_by_role("radio", name=yes_no, exact=True)
+        if radio.count() == 1:
+            radio.check()
+            if not radio.is_checked():
+                raise ValueError("网页未保留 Environmentally hazardous 的选项")
+            break
+    else:
+        raise ValueError("无法定位 Environmentally hazardous 选项")
+
+
+def expect_value(control, pattern, field):
+    try:
+        expect(control).to_have_value(pattern, timeout=3000)
+    except AssertionError as error:
+        raise ValueError(f"网页未保留危险品字段 {field} 的值") from error
+
+
+def fill_collection_times(page, values):
+    region = page.locator('[data-test="book-section-collection-and-delivery"] .collection-time').filter(visible=True)
+    controls = {}
+    for field in COLLECTION_TIMES:
+        label = re.compile(rf"^\s*{field}\s*\*?\s*$", re.I)
+        control = region.locator('input[role="combobox"]').and_(region.get_by_label(label)).filter(visible=True)
+        control.wait_for(state="visible", timeout=5000)
+        controls[field] = control
+        if control.input_value().strip() != values[field]:
+            control.fill(values[field])
+            option = shown_option(page, re.compile(rf"^\s*{re.escape(values[field])}\s*$"))
+            if option.count() == 1:
+                option.click()
+            else:
+                control.press("Tab")
+    for field, control in controls.items():
+        try:
+            expect(control).to_have_value(values[field], timeout=3000)
+        except AssertionError as error:
+            raise ValueError(f"网页未保留取货时间 {field} {values[field]}，本票尚未保存") from error
+    print(f"取货时间已核对：{values['from']}–{values['to']}", flush=True)
+
+
+def preview_targoflex(page, values):
+    open_order(page, step_review=True)
+    fields = order_fields(values)
+    start = fields.index("product")
+    end = fields.index("incoterms")
+    if fields[start:end + 1] != ["product", "incoterms"]:
+        raise ValueError("专项预览需要一条 targoflex 订单及 Incoterms")
+    if page.get_by_role("button", name="New address", exact=True).filter(visible=True).count():
+        print("使用第 24 行填写收货地址，启用 Product 和 Incoterms。", flush=True)
+        fill_consignee(page, values, step_review=False)
+    if values["collection date"]:
+        print("选择 Excel 中的取货日期。", flush=True)
+        set_field(page, page, "collection date", values["collection date"])
+    verified = []
+    for field in fields[start:end + 1]:
+        value = values[field]
+        if not value:
+            raise ValueError(f"预览行缺少 {field}")
+        print(f"尝试选择 {field}: {value}", flush=True)
+        try:
+            set_field(page, page, field, value)
+        except Error as error:
+            raise ValueError(f"{field} 无法选择：{error}") from error
+        control = find_control(page, field)
+        wrapper = control.locator("xpath=ancestor::div[contains(concat(' ',normalize-space(@class),' '),' v-field ')][1]")
+        selection = wrapper.locator(".v-select__selection-text, .v-select__selection").filter(visible=True)
+        expected = re.compile(rf"^\s*{re.escape(value)}(?:\s*[-–:]\s*.+)?\s*$" if field == "incoterms"
+                              else rf"^\s*{re.escape(value)}\s*$", re.I)
+        actual = control.input_value()
+        if not expected.fullmatch(actual):
+            labels = [item.strip() for item in selection.all_inner_texts() if expected.fullmatch(item)]
+            if not labels:
+                raise ValueError(f"{field} 选中后未读回 {value}")
+            actual = labels[0]
+        verified.append(f"{field}: {actual}")
+    result = "\n".join(verified)
+    print(result, flush=True)
+    review_notice(result + "\n中间三个字段已跳过。点「确定」结束预览。")
 
 
 def run(args, orders):
@@ -591,6 +855,7 @@ def run(args, orders):
             browser = playwright.chromium.launch(channel="msedge", headless=False)
             try:
                 page = browser.new_page()
+                page.dachser_guided_preview = args.preview and not args.step_review
                 page.set_default_timeout(5000)
                 page.goto(URL, wait_until="domcontentloaded")
                 if args.step_review:
@@ -601,13 +866,14 @@ def run(args, orders):
                     print(f"正在处理 Excel 第 {row} 行。")
                     key = values["order references"].casefold()
                     record = log.execute("SELECT status FROM orders WHERE reference = ?", (key,)).fetchone()
-                    if record == ("saved",):
+                    if record == ("saved",) and "un number" not in values:
                         write_status(args.file, args.sheet, row, key)
                         print(f"已补写第 {row} 行的「已成功」。")
                         continue
-                    if record == ("pending",):
+                    if record in {("saved",), ("pending",)}:
                         print(f"上次保存结果待核对。订单参考号：{values['order references']}")
-                        decision = ask_decision(f"请核对订单参考号 {values['order references']}。已保存输入 YES，确认没保存且要重试输入 RETRY，取消则跳过本票。")
+                        detail = "请一并核对已保存订单的危险品资料是否与当前 Excel 一致。" if "un number" in values else ""
+                        decision = ask_decision(f"请核对订单参考号 {values['order references']}。{detail}已保存且资料一致输入 YES，确认没保存且要重试输入 RETRY，取消则跳过本票。")
                         if decision == "YES":
                             log.execute("UPDATE orders SET status = 'saved' WHERE reference = ?", (key,))
                             log.commit()
@@ -623,7 +889,7 @@ def run(args, orders):
                         if args.step_review:
                             review_notice("本行字段已核对完毕。点「确定」结束预览。")
                         else:
-                            input("预览完成。核对表单后按 Enter 退出预览。")
+                            review_notice("整票表单已填写，请核对。点「确定」结束预览。")
                         return
                     log.execute("INSERT INTO orders VALUES (?, 'pending')", (key,))
                     log.commit()
@@ -661,9 +927,13 @@ def main():
     parser.add_argument("--step-review", action="store_true", help="逐字段弹窗确认，始终只预览")
     parser.add_argument("--goods-preview", action="store_true", help="只测试货值金额，必须指定 --row")
     parser.add_argument("--currency-preview", action="store_true", help="只测试 EUR 币种下拉框")
+    parser.add_argument("--targoflex-preview", action="store_true", help="只验证 targoflex 和 Incoterms，必须指定 --row")
     parser.add_argument("--inspect-controls", type=Path, help="只采集页面控件结构")
     parser.add_argument("--inspect-two-fields", type=Path, help="只采集货值和电话号码输入框")
+    parser.add_argument("--inspect-from-to", type=Path, help="只采集 from 和 to 控件")
     args = parser.parse_args()
+    if args.targoflex_preview and args.row is None:
+        parser.error("--targoflex-preview 需要指定 --row")
     if args.goods_preview and args.row is None:
         parser.error("--goods-preview 需要指定 --row")
     if args.step_review:
@@ -688,7 +958,7 @@ def main():
                 finally:
                     browser.close()
             return
-        if args.inspect_controls or args.inspect_two_fields:
+        if args.inspect_controls or args.inspect_two_fields or args.inspect_from_to:
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(channel="msedge", headless=False)
                 try:
@@ -696,7 +966,10 @@ def main():
                     page.goto(URL, wait_until="domcontentloaded")
                     review_notice("只读诊断：请手动登录，打开 New transport order，再点「确定」。")
                     order_form(page).wait_for(state="visible", timeout=10000)
-                    if args.inspect_two_fields:
+                    if args.inspect_from_to:
+                        page.evaluate("() => { window.dachserCollectionWindow = true; }")
+                        inspect_two_fields(page, args.inspect_from_to, collection_window=True)
+                    elif args.inspect_two_fields:
                         inspect_two_fields(page, args.inspect_two_fields)
                     else:
                         inspect_controls(page, args.inspect_controls)
@@ -711,6 +984,21 @@ def main():
             return
         if args.validate:
             print(f"Excel 校验通过，共 {len(orders)} 票、{len(FIELDS)} 列。")
+            return
+        if args.targoflex_preview:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel="msedge", headless=False)
+                try:
+                    page = browser.new_page()
+                    page.goto(URL, wait_until="domcontentloaded")
+                    review_notice("请登录并打开空白 New transport order，再点「确定」。脚本会先填写启用下拉框所需的收货地址和日期，再测试 Product 与 Incoterms。本次不保存。")
+                    try:
+                        preview_targoflex(page, orders[0][1])
+                    except (Error, ValueError) as error:
+                        print(f"targoflex 预览未通过：{error}", flush=True)
+                        review_notice("预览未通过。页面保留供检查，点「确定」后关闭。")
+                finally:
+                    browser.close()
             return
         if args.goods_preview:
             _, values = orders[0]
