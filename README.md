@@ -8,16 +8,16 @@
 
 ```powershell
 python -m pip install -r requirements.txt
-python .\dachser_orders.py "$env:USERPROFILE\Desktop\dachser.xlsx" --validate
+python .\dachser_orders.py "C:\path\to\orders.xlsx" --validate
 ```
 
-双击 `启动DACHSER批量处理.cmd` 处理桌面的 `dachser.xlsx`。文件在其他位置时，可以直接传入路径。
+双击 `启动DACHSER批量处理.cmd`，在弹出的窗口里选择要处理的 `.xlsx` 文件。文件可以放在任意文件夹，文件名也可以自定。也可以把文件拖到启动器上，或在命令行直接传入路径。旧版 `.xls` 请先另存为 `.xlsx`。
 
 ```powershell
 python .\dachser_orders.py "C:\path\to\orders.xlsx"
 ```
 
-运行前关闭正在编辑该工作簿的 Excel 或 WPS 窗口。进入 Edge 后手动登录，打开 **New transport order**，再确认提示。使用 `--sheet` 可指定工作表，默认使用活动工作表。
+运单号和处理状态会写回所选工作簿。运行前关闭正在编辑该文件的 Excel 或 WPS 窗口。进入 Edge 后手动登录，打开 **New transport order**，再确认提示。使用 `--sheet` 可指定工作表，默认使用活动工作表。
 
 ## 工作簿
 
