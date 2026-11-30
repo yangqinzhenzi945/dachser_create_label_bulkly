@@ -947,17 +947,23 @@ def read_list_shipping_number(page, reference):
 def lookup_list_shipping_number(page, reference):
     if page.url.split("?", 1)[0].rstrip("/") != ORDER_OVERVIEW_URL:
         page.goto(ORDER_OVERVIEW_URL, wait_until="domcontentloaded")
-    all_orders = page.get_by_role("tab", name="All", exact=True).filter(visible=True)
-    if not all_orders.count():
-        all_orders = page.get_by_text("All", exact=True).filter(visible=True)
-    try:
-        all_orders.wait_for(state="visible", timeout=5000)
-        if all_orders.get_attribute("aria-selected") != "true":
-            all_orders.click(timeout=5000)
-        page.get_by_text(reference, exact=True).filter(visible=True).first.wait_for(state="visible", timeout=5000)
-    except Error:
-        pass
-    return read_list_shipping_number(page, reference)
+    for attempt in range(2):
+        if attempt:
+            page.reload(wait_until="domcontentloaded")
+        all_orders = page.get_by_role("tab", name="All", exact=True).filter(visible=True)
+        if not all_orders.count():
+            all_orders = page.get_by_text("All", exact=True).filter(visible=True)
+        try:
+            all_orders.wait_for(state="visible", timeout=5000)
+            if all_orders.get_attribute("aria-selected") != "true":
+                all_orders.click(timeout=5000)
+            page.get_by_text(reference, exact=True).filter(visible=True).first.wait_for(state="visible", timeout=10000)
+        except Error:
+            pass
+        result = read_list_shipping_number(page, reference)
+        if result["number"] or result["count"] > 1:
+            return result
+    return result
 
 
 def require_shipping_number(page, reference):
@@ -1003,7 +1009,7 @@ def check_and_save(page, save, row, goods_value):
         if page.is_closed():
             raise ValueError(f"第 {row} 行：浏览器窗口关闭，保存结果待核对")
         if not save.is_visible():
-            print(f"第 {row} 行的填写页已关闭，确认保存。", flush=True)
+            print(f"第 {row} 行的填写页已关闭，正在核对运单号。", flush=True)
             return
         guide_preview(page, "修复保存校验", f"第 {row} 行点保存后，填写页仍打开。请在网页修复所显示的问题，等 Check and save 可点击后，再回弹窗点「确定」。")
         if save.is_visible():
@@ -1072,9 +1078,9 @@ def run(args, orders):
                     log.execute("INSERT INTO orders VALUES (?, 'pending')", (key,))
                     log.commit()
                     check_and_save(page, save, row, values["goods value"])
+                    number = require_shipping_number(page, values["order references"])
                     log.execute("UPDATE orders SET status = 'saved' WHERE reference = ?", (key,))
                     log.commit()
-                    number = number or require_shipping_number(page, values["order references"])
                     write_status(args.file, args.sheet, row, key, shipping_number=number)
                     print(f"第 {row} 行已保存，运单号：{number}", flush=True)
                     if args.show_shipment_number:
