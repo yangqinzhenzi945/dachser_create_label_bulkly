@@ -8,7 +8,7 @@ import re
 import sqlite3
 from tempfile import NamedTemporaryFile
 import tkinter as tk
-from tkinter import simpledialog, ttk
+from tkinter import filedialog, simpledialog, ttk
 
 from openpyxl import load_workbook
 from playwright.sync_api import Error, expect, sync_playwright
@@ -1091,9 +1091,24 @@ def run(args, orders):
                 browser.close()
 
 
+def choose_order_workbook():
+    window = tk.Tk()
+    window.withdraw()
+    window.attributes("-topmost", True)
+    try:
+        selected = filedialog.askopenfilename(
+            parent=window,
+            title="选择要处理的 DACHSER 订单 Excel",
+            filetypes=[("Excel 工作簿", "*.xlsx")],
+        )
+    finally:
+        window.destroy()
+    return Path(selected) if selected else None
+
+
 def main():
     parser = argparse.ArgumentParser(description="从 Excel 批量填写 DACHSER 运输订单")
-    parser.add_argument("file", type=Path, help="Excel 文件路径")
+    parser.add_argument("file", nargs="?", type=Path, help="Excel 文件路径，省略时打开文件选择窗口")
     parser.add_argument("--sheet", help="工作表名，默认使用活动工作表")
     parser.add_argument("--row", type=int, help="只处理指定的 Excel 行号")
     parser.add_argument("--show-shipment-number", action="store_true", help="单票演示，保存后保留窗口供指出运单号")
@@ -1107,6 +1122,12 @@ def main():
     parser.add_argument("--inspect-two-fields", type=Path, help="只采集货值和电话号码输入框")
     parser.add_argument("--inspect-from-to", type=Path, help="只采集 from 和 to 控件")
     args = parser.parse_args()
+    if args.file is None:
+        args.file = choose_order_workbook()
+        if args.file is None:
+            return
+    if args.file.suffix.casefold() != ".xlsx":
+        parser.error("请选择 .xlsx 文件。旧版 .xls 请先另存为 .xlsx。")
     if args.show_shipment_number and (args.row is None or args.preview or args.step_review):
         parser.error("--show-shipment-number 需要指定 --row 并使用正式保存模式")
     if args.targoflex_preview and args.row is None:
