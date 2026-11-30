@@ -15,6 +15,7 @@ from playwright.sync_api import Error, expect, sync_playwright
 
 
 URL = "https://platform.dachser.com/"
+ORDER_OVERVIEW_URL = "https://platform.dachser.com/shipments/book"
 MENU = '//*[@id="app"]/div/div/header/div/div[2]/div/div[1]/button'
 NEW_ORDER = '//*[@id="v-menu-v-7"]/div/div/div[1]/div/div'
 FIELDS = {
@@ -56,6 +57,8 @@ MONTHS = (
 )
 STATUS_HEADER = "处理状态"
 SUCCESS = "已成功"
+SHIPPING_HEADER = "shipping number"
+SHIPPING_NUMBER_XPATH = '//*[@id="app"]/div/div/main/div/div/div/div/div/div/div/div/div/div/div[1]/div/div[2]/h2/span'
 COLLECTION_TIMES = ("from", "to")
 TARGOFLEX_SKIPPED_FIELDS = {"delivery option", "contact name", "phone number"}
 DANGEROUS_GOODS_FIELDS = {
@@ -153,24 +156,22 @@ def read_orders(path, sheet_name):
         workbook.close()
 
 
-def write_status(path, sheet_name, row=None, reference=None):
+def write_status(path, sheet_name, row=None, reference=None, *, shipping_number=None, mark_success=True):
     while True:
         try:
-            update_status(path, sheet_name, row, reference)
+            update_status(path, sheet_name, row, reference, shipping_number, mark_success)
             return
         except PermissionError:
             review_notice("无法写入 Excel。请关闭 Excel 或 WPS 中打开的 dachser.xlsx，再点「确定」重试写入。")
 
 
-def update_status(path, sheet_name, row, reference):
+def update_status(path, sheet_name, row, reference, shipping_number=None, mark_success=True):
     workbook = load_workbook(path)
     temporary = None
     try:
         sheet = workbook[sheet_name] if sheet_name else workbook.active
         headers = [str(cell.value or "").strip().casefold() for cell in sheet[1]]
         column = headers.index(STATUS_HEADER) + 1 if STATUS_HEADER in headers else sheet.max_column + 1
-        if column <= sheet.max_column and any(headers[column:]):
-            raise ValueError("请将「处理状态」列移到最后一列。")
         if row is None and STATUS_HEADER in headers:
             return
         sheet.cell(1, column, STATUS_HEADER)
@@ -178,7 +179,16 @@ def update_status(path, sheet_name, row, reference):
             reference_cell = sheet.cell(row, headers.index("order references") + 1)
             if cell_text(reference_cell, "order references").casefold() != reference:
                 raise ValueError("Excel 行对应的参考号已变化，请重新打开脚本核对。")
-            sheet.cell(row, column, SUCCESS)
+            if shipping_number is not None:
+                shipping_column = headers.index(SHIPPING_HEADER) + 1 if SHIPPING_HEADER in headers else max(sheet.max_column, column) + 1
+                sheet.cell(1, shipping_column, SHIPPING_HEADER)
+                shipping_cell = sheet.cell(row, shipping_column)
+                if shipping_cell.value is not None and str(shipping_cell.value).strip() != shipping_number:
+                    raise ValueError("Excel 里已有不同的运单号，请核对后再继续")
+                shipping_cell.value = shipping_number
+                shipping_cell.number_format = "@"
+            if mark_success:
+                sheet.cell(row, column, SUCCESS)
         with NamedTemporaryFile(dir=path.parent, suffix=".xlsx", delete=False) as file:
             temporary = Path(file.name)
         workbook.save(temporary)
@@ -190,12 +200,13 @@ def update_status(path, sheet_name, row, reference):
 
 
 def label_pattern(field):
-    names = "|".join(re.escape(name) for name in FIELDS[field].split("|"))
+    names = "|".join(re.escape(name) for name in FIELDS.get(field, "Mobile number").split("|"))
     return re.compile(rf"^\s*(?:{names})\s*\*?\s*$", re.I)
 
 
 def goods_value_region(scope):
-    title = scope.get_by_text(re.compile(r"^\s*Goods value\s*:?\s*$", re.I)).filter(visible=True)
+    freight = scope.locator('[data-test="book-section-freight"]').filter(visible=True)
+    title = freight.get_by_text(re.compile(r"^\s*Goods value\s*:?\s*$", re.I)).filter(visible=True)
     title.wait_for(state="visible", timeout=5000)
     for depth in range(1, 7):
         region = title.locator("xpath=" + "/".join([".."] * depth))
@@ -210,9 +221,10 @@ def goods_value_region(scope):
 
 def find_control(scope, field):
     label = label_pattern(field)
-    if field == "phone number":
+    if field in {"phone number", "mobile number"}:
+        label_for = "form-mobile" if field == "mobile number" else "form-telephone"
         phone = scope.locator(".dfe-phone-input").filter(
-            has=scope.locator('label[for="form-telephone"]').filter(has_text=label)
+            has=scope.locator(f'label[for="{label_for}"]').filter(has_text=label)
         ).locator('input[type="tel"]').filter(visible=True)
         phone.wait_for(state="visible", timeout=5000)
         return phone
@@ -374,16 +386,25 @@ def set_field(page, scope, field, value):
             value = datetime.strptime(value, "%d.%m.%Y").date().isoformat()
     control.fill(value)
     control.press("Tab")
-    if field in {"length", "goods value", "weight"}:
-        actual = re.sub(r"[\s\u00a0]", "", control.input_value())
-        formats = (
-            (r"\d+(?:\.\d+)?", actual),
-            (r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", actual.replace(",", "")),
-            (r"(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?", actual.replace(".", "").replace(",", ".")),
-        )
-        if not any(re.fullmatch(pattern, actual) and float(normalized) == float(value)
-                   for pattern, normalized in formats):
-            raise ValueError("网页未保留表格数值")
+    if field == "mobile number":
+        entered = re.sub(r"\D", "", value)
+        actual = re.sub(r"\D", "", control.input_value())
+        if actual not in {entered, entered.removeprefix("0")}:
+            raise ValueError("Mobile number 读回结果与 Excel 不一致")
+        print("已填写并核对 Mobile number。", flush=True)
+    if field in {"length", "goods value", "weight"} and not numeric_input_matches(control.input_value(), value):
+        raise ValueError("网页未保留表格数值")
+
+
+def numeric_input_matches(actual, value):
+    actual = re.sub(r"\s", "", actual)
+    formats = (
+        (r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", actual.replace(",", "")),
+        (r"(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?", actual.replace(".", "").replace(",", ".")),
+    )
+    expected = Decimal(value.replace(",", "."))
+    return any(re.fullmatch(pattern, actual) and Decimal(normalized) == expected
+               for pattern, normalized in formats)
 
 
 def confirm_field(field, value, filled):
@@ -443,19 +464,23 @@ def fill_fields(page, scope, values, fields, step_review):
     for field in fields:
         if not values[field]:
             continue
+        target = ("mobile number" if field == "phone number"
+                  and values.get("delivery option", "").casefold() == "automatic delivery booking"
+                  else field)
+        display = FIELDS.get(target, "Mobile number").split("|")[0]
         try:
-            set_field(page, scope, field, values[field])
+            set_field(page, scope, target, values[field])
             filled = True
         except (Error, ValueError) as error:
             filled = False
-            print(f"{FIELDS[field].split('|')[0]} 自动填写失败：{error}", flush=True)
+            print(f"{display} 自动填写失败：{error}", flush=True)
             if getattr(page, "dachser_guided_preview", False):
-                guide_preview(page, field, f"请在网页演示怎么填写 {FIELDS[field].split('|')[0]}。演示完成后点「确定」，脚本会记录点击并继续预览。")
+                guide_preview(page, target, f"请在网页演示怎么填写 {display}。演示完成后点「确定」，脚本会记录点击并继续预览。")
                 continue
             if step_review:
                 confirm_field(field, values[field], filled)
                 continue
-            print(f"请在网页填写 {FIELDS[field].split('|')[0]} = {values[field]}。")
+            print(f"请在网页填写 {display} = {values[field]}。")
             print(f"定位或填写未完成（{type(error).__name__}）。")
             manual_value = values[field]
             if field == "weight":
@@ -464,7 +489,7 @@ def fill_fields(page, scope, values, fields, step_review):
                 except ValueError:
                     review_notice("请核对重量并在网页填写正确的整数公斤，然后点「确定」。")
                     continue
-            review_notice(f"请在网页手动填写 {FIELDS[field].split('|')[0]} = {manual_value}，然后点「确定」。")
+            guide_preview(page, target, f"请在网页演示如何填写 {display} = {manual_value}，完成后点「确定」。")
         if step_review:
             confirm_field(field, values[field], filled)
 
@@ -493,6 +518,13 @@ def guide_preview(page, field, message):
         review_notice("这一步还没记录到网页点击。请先在 Edge 演示，再点「确定」。")
         clicks = page.evaluate("() => window.dachserGuideClicks")
         print(f"补充演示记录 {field}: {json.dumps(clicks, ensure_ascii=False)}", flush=True)
+    if clicks:
+        record = Path(__file__).with_name("dachser-guide-events.jsonl")
+        with record.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"step": field, "clicks": clicks}, ensure_ascii=False) + "\n")
+        print(f"已记录「{field}」的 {len(clicks)} 次点击，待确认是否自动化。", flush=True)
+    else:
+        print(f"「{field}」未记录到点击。", flush=True)
 
 
 def order_form(page):
@@ -626,9 +658,9 @@ def open_order(page, step_review):
             save.wait_for(state="visible", timeout=8000)
             break
         except Error:
-            if not step_review or page.is_closed():
+            if page.is_closed():
                 raise
-            continue_notice("网页还未显示 Check and save。请登录并打开 New transport order。", True)
+            continue_notice("这次打开的 Edge 还没有显示 Check and save。请在同一个窗口登录，用 Create 打开 New transport order，看到表单底部的 Check and save 后再回来。", step_review)
     return save
 
 
@@ -694,10 +726,7 @@ def fill_dangerous_goods(page, values):
     except (Error, ValueError) as error:
         print(f"UN number 自动选择失败：{error}", flush=True)
         message = f"请在危险品查找窗口搜索 {values['un number']}，核对结果，点正确行的圆钮，再点 Select。回到订单表单后点「确定」。"
-        if getattr(page, "dachser_guided_preview", False):
-            guide_preview(page, "UN number", message)
-        else:
-            review_notice(message)
+        guide_preview(page, "UN number", message)
         page.get_by_placeholder("UN number", exact=True).filter(visible=True).wait_for(state="hidden")
     for field in ("no. of packages", "dangerous goods packaging", "gross mass"):
         try:
@@ -721,21 +750,48 @@ def select_un_number(page, value):
     page.get_by_role("button", name="Add dangerous goods", exact=True).filter(visible=True).click()
     page.get_by_role("button", name="UN number", exact=True).filter(visible=True).click()
     page.get_by_placeholder("UN number", exact=True).filter(visible=True).fill(value)
-    rows = page.locator("tr:not(:has(tr))").filter(
-        has_text=re.compile(rf"^\s*{re.escape(value)}\b"), visible=True)
+    result_table = "#table-wrapper > table > tbody > tr"
     if value == "3480":
-        rows = rows.filter(has_text=re.compile(r"Cell\s*>\s*20Wh,\s*Battery\s*>\s*100Wh", re.I))
-        target = page.locator('xpath=//*[@id="table-wrapper"]/table/tbody/tr[2]/td[1]/div/div[1]/div/div/div/div/div/i/svg')
-        target_row = target.locator("xpath=ancestor::tr[1]").and_(rows)
-        rows.first.wait_for(state="visible", timeout=5000)
-        if target_row.count() == 1:
-            target.click()
-            if not target_row.locator('input[type="radio"]').is_checked():
-                raise ValueError("UN 3480 的结果行未被选中")
-        else:
-            rows.locator('input[type="radio"]').filter(visible=True).check()
+        ready_timeout = 5000
+        radios = page.locator("#table-wrapper tr input[type=radio]")
+        radio = radios.nth(1)
+        row = radio.locator("xpath=ancestor::tr[1]")
+        try:
+            expect(row).to_contain_text(re.compile(r"(?<!\d)3480(?!\d)"), timeout=ready_timeout, use_inner_text=True)
+        except AssertionError as error:
+            raise ValueError("等待 5 秒后，UN 搜索结果第二行仍未显示 3480") from error
+        try:
+            radio.check(timeout=2500)
+        except Error:
+            activator = radio.locator("xpath=ancestor::*[contains(concat(' ',normalize-space(@class),' '),' v-selection-control__input ')][1]")
+            activator.click(timeout=4000)
+        try:
+            expect(radio).to_be_checked(timeout=ready_timeout)
+        except AssertionError as error:
+            raise ValueError("UN 3480 第二行未选中") from error
+        confirm = page.locator('xpath=//*[@id="app"]/div/div/div[3]/nav/div[2]/div/div/div/div/div[2]/div[5]/div[2]/div/div[4]/button[1]/span[3]')
+        confirm.click(timeout=ready_timeout)
+        page.get_by_placeholder("UN number", exact=True).filter(visible=True).wait_for(state="hidden")
+        print("已选中 UN 3480 的第二行并点击 Select。", flush=True)
+        return
+    result = page.wait_for_function(r"""({selector, code}) => {
+        const rows = [...document.querySelectorAll(selector)];
+        const matches = rows.flatMap((row, index) => {
+            const cells = [...row.cells].map(cell => cell.innerText.trim());
+            const exactCode = cells.some(cell => cell === code);
+            return row.getClientRects().length && exactCode ? [index + 1] : [];
+        });
+        return matches.length === 1 ? matches[0] : false;
+    }""", arg={"selector": result_table, "code": value}, timeout=8000)
+    row = page.locator(result_table).nth(result.json_value() - 1)
+    marker = row.locator("td:first-child i svg").filter(visible=True)
+    radio = row.locator('input[type="radio"], input[type="checkbox"]')
+    if marker.count() == 1:
+        marker.click()
     else:
-        rows.locator('input[type="radio"], input[type="checkbox"]').filter(visible=True).check()
+        radio.check()
+    if not radio.is_checked():
+        raise ValueError(f"UN {value} 的结果行未被选中")
     page.get_by_role("button", name="Select", exact=True).filter(visible=True).click()
 
 
@@ -840,6 +896,125 @@ def preview_targoflex(page, values):
     review_notice(result + "\n中间三个字段已跳过。点「确定」结束预览。")
 
 
+def read_shipping_number(page, reference, timeout=5000):
+    marker = page.locator("xpath=" + SHIPPING_NUMBER_XPATH).filter(visible=True)
+    heading = page.get_by_role("heading", name=re.compile(r"^\s*Shipment\s+[0-9]+\s*$", re.I)).filter(visible=True)
+    candidates = marker.or_(heading)
+    try:
+        candidates.first.wait_for(state="visible", timeout=timeout)
+    except Error:
+        return None
+    verified = set()
+    for candidate in candidates.all():
+        scope = candidate.locator("xpath=ancestor::main[1]")
+        matching = scope.get_by_text(re.compile(rf"^\s*{re.escape(reference)}\s*$", re.I)).filter(visible=True)
+        if matching.count():
+            match = re.fullmatch(r"\s*(?:Shipment\s+)?([0-9]+)\s*", candidate.inner_text(timeout=timeout), re.I)
+            if match:
+                verified.add(match.group(1))
+    return next(iter(verified)) if len(verified) == 1 else None
+
+
+def read_list_shipping_number(page, reference):
+    return page.evaluate(r"""reference => {
+        const normalize = text => text.trim().replace(/\s+/g, ' ').toLowerCase();
+        const expected = normalize(reference);
+        const visible = el => el.getClientRects().length > 0;
+        const matches = [];
+        for (const table of document.querySelectorAll('table')) {
+            if (!visible(table) || !table.tHead) continue;
+            const headers = [...table.tHead.rows].at(-1);
+            if (!headers) continue;
+            const index = caption => [...headers.cells].findIndex(cell => normalize(cell.innerText) === caption);
+            const references = index('references');
+            const shipment = index('shipment number');
+            if (references < 0 || shipment < 0) continue;
+            for (const body of table.tBodies) {
+                for (const row of body.rows) {
+                    if (!visible(row) || !row.cells[references] || !row.cells[shipment]) continue;
+                    const cell = row.cells[references];
+                    const labels = [cell, ...cell.querySelectorAll('span, button, a')];
+                    if (!labels.some(label => visible(label) && normalize(label.innerText) === expected)) continue;
+                    const value = row.cells[shipment].innerText.trim();
+                    matches.push(/^\d+$/.test(value) ? value : null);
+                }
+            }
+        }
+        return {count: matches.length, number: matches.length === 1 ? matches[0] : null};
+    }""", reference)
+
+
+def lookup_list_shipping_number(page, reference):
+    if page.url.split("?", 1)[0].rstrip("/") != ORDER_OVERVIEW_URL:
+        page.goto(ORDER_OVERVIEW_URL, wait_until="domcontentloaded")
+    all_orders = page.get_by_role("tab", name="All", exact=True).filter(visible=True)
+    if not all_orders.count():
+        all_orders = page.get_by_text("All", exact=True).filter(visible=True)
+    try:
+        all_orders.wait_for(state="visible", timeout=5000)
+        if all_orders.get_attribute("aria-selected") != "true":
+            all_orders.click(timeout=5000)
+        page.get_by_text(reference, exact=True).filter(visible=True).first.wait_for(state="visible", timeout=5000)
+    except Error:
+        pass
+    return read_list_shipping_number(page, reference)
+
+
+def require_shipping_number(page, reference):
+    result = lookup_list_shipping_number(page, reference)
+    if result["number"]:
+        print(f"已从订单列表核对并读回运单号：{result['number']}", flush=True)
+        return result["number"]
+    number = None
+    while number is None:
+        reason = "列表中有多条相同参考号" if result["count"] > 1 else "当前列表未找到可核对的运单号"
+        guide_preview(page, "查找运单号", f"{reason}。请演示如何找到 {reference} 对应运单，在列表筛到唯一一条或打开正确详情，再点「确定」。关闭提示可暂停，订单不会重复提交。")
+        result = read_list_shipping_number(page, reference)
+        number = result["number"] or read_shipping_number(page, reference)
+    return number
+
+
+def verify_goods_before_save(page, value):
+    if not value:
+        return
+    while True:
+        try:
+            select_currency(page)
+            amount, currency = goods_value_region(page)
+            if not numeric_input_matches(amount.input_value(), value):
+                set_field(page, page, "goods value", value)
+            if numeric_input_matches(amount.input_value(), value) and currency.input_value().strip().upper() == "EUR":
+                print(f"保存前已核对 Goods value：{value} EUR", flush=True)
+                return
+        except (Error, ValueError, InvalidOperation) as error:
+            print(f"保存前货值核对失败：{error}", flush=True)
+        guide_preview(page, "核对货值", f"请演示如何把 Freight 中的 Goods value 填成 {value} EUR。网页保留正确值后点「确定」。")
+
+
+def check_and_save(page, save, row, goods_value):
+    verify_goods_before_save(page, goods_value)
+    save.click()
+    while True:
+        try:
+            save.wait_for(state="hidden", timeout=10000)
+        except Error:
+            if page.is_closed():
+                raise
+        if page.is_closed():
+            raise ValueError(f"第 {row} 行：浏览器窗口关闭，保存结果待核对")
+        if not save.is_visible():
+            print(f"第 {row} 行的填写页已关闭，确认保存。", flush=True)
+            return
+        guide_preview(page, "修复保存校验", f"第 {row} 行点保存后，填写页仍打开。请在网页修复所显示的问题，等 Check and save 可点击后，再回弹窗点「确定」。")
+        if save.is_visible():
+            try:
+                expect(save).to_be_enabled(timeout=5000)
+            except AssertionError:
+                continue
+            verify_goods_before_save(page, goods_value)
+            save.click()
+
+
 def run(args, orders):
     # The reference is the resume key, including across different input files.
     journal = Path(__file__).with_name("dachser_progress.sqlite3")
@@ -854,7 +1029,7 @@ def run(args, orders):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(channel="msedge", headless=False)
             try:
-                page = browser.new_page()
+                page = browser.new_page(locale="en-GB")
                 page.dachser_guided_preview = args.preview and not args.step_review
                 page.set_default_timeout(5000)
                 page.goto(URL, wait_until="domcontentloaded")
@@ -866,10 +1041,6 @@ def run(args, orders):
                     print(f"正在处理 Excel 第 {row} 行。")
                     key = values["order references"].casefold()
                     record = log.execute("SELECT status FROM orders WHERE reference = ?", (key,)).fetchone()
-                    if record == ("saved",) and "un number" not in values:
-                        write_status(args.file, args.sheet, row, key)
-                        print(f"已补写第 {row} 行的「已成功」。")
-                        continue
                     if record in {("saved",), ("pending",)}:
                         print(f"上次保存结果待核对。订单参考号：{values['order references']}")
                         detail = "请一并核对已保存订单的危险品资料是否与当前 Excel 一致。" if "un number" in values else ""
@@ -877,7 +1048,11 @@ def run(args, orders):
                         if decision == "YES":
                             log.execute("UPDATE orders SET status = 'saved' WHERE reference = ?", (key,))
                             log.commit()
-                            write_status(args.file, args.sheet, row, key)
+                            number = require_shipping_number(page, values["order references"])
+                            write_status(args.file, args.sheet, row, key, shipping_number=number)
+                            print(f"第 {row} 行运单号：{number}", flush=True)
+                            if args.show_shipment_number:
+                                review_notice("这票已确认保存。请保留 Edge 中显示运单号的页面，并在聊天里告诉我它的位置。现在先别点「确定」，点击后窗口会关闭。")
                             continue
                         if decision != "RETRY":
                             print(f"跳过第 {row} 行，保留待核对记录。")
@@ -891,26 +1066,19 @@ def run(args, orders):
                         else:
                             review_notice("整票表单已填写，请核对。点「确定」结束预览。")
                         return
+                    number = read_shipping_number(page, values["order references"], timeout=600)
+                    if number is not None:
+                        write_status(args.file, args.sheet, row, key, shipping_number=number, mark_success=False)
                     log.execute("INSERT INTO orders VALUES (?, 'pending')", (key,))
                     log.commit()
-                    success = page.get_by_text(
-                        re.compile(r"^(?:(?:The )?(?:transport )?order (?:has been )?saved successfully|Successfully saved|Saved successfully)[.!]?$", re.I)
-                    ).filter(visible=True)
-                    try:
-                        success.first.wait_for(state="hidden", timeout=7000)
-                        save.click()
-                        success.first.wait_for(state="visible", timeout=3500)
-                    except Error:
-                        print(f"第 {row} 行的保存结果需要核对，脚本已暂停。")
-                        if ask_decision(f"请在网页处理异常并核对参考号 {values['order references']}。确认已保存后输入 YES，取消则跳过本票。") != "YES":
-                            print(f"跳过第 {row} 行。本行留空，下次启动会再次提示核对。")
-                            if index + 1 < len(pending) and save.is_visible():
-                                page.goto(URL, wait_until="domcontentloaded")
-                            continue
+                    check_and_save(page, save, row, values["goods value"])
                     log.execute("UPDATE orders SET status = 'saved' WHERE reference = ?", (key,))
                     log.commit()
-                    write_status(args.file, args.sheet, row, key)
-                    print(f"第 {row} 行已保存。")
+                    number = number or require_shipping_number(page, values["order references"])
+                    write_status(args.file, args.sheet, row, key, shipping_number=number)
+                    print(f"第 {row} 行已保存，运单号：{number}", flush=True)
+                    if args.show_shipment_number:
+                        review_notice("这票已保存。请在 Edge 打开该票的运单号页面，然后在聊天里告诉我运单号的位置。现在先别点「确定」，点击后窗口会关闭。")
                     if save.is_visible() and index + 1 < len(pending):
                         review_notice("请返回订单列表或打开一张空白新订单，再点「确定」。")
             finally:
@@ -922,6 +1090,7 @@ def main():
     parser.add_argument("file", type=Path, help="Excel 文件路径")
     parser.add_argument("--sheet", help="工作表名，默认使用活动工作表")
     parser.add_argument("--row", type=int, help="只处理指定的 Excel 行号")
+    parser.add_argument("--show-shipment-number", action="store_true", help="单票演示，保存后保留窗口供指出运单号")
     parser.add_argument("--validate", action="store_true", help="只验证 Excel")
     parser.add_argument("--preview", action="store_true", help="只填写首票供核对")
     parser.add_argument("--step-review", action="store_true", help="逐字段弹窗确认，始终只预览")
@@ -932,6 +1101,8 @@ def main():
     parser.add_argument("--inspect-two-fields", type=Path, help="只采集货值和电话号码输入框")
     parser.add_argument("--inspect-from-to", type=Path, help="只采集 from 和 to 控件")
     args = parser.parse_args()
+    if args.show_shipment_number and (args.row is None or args.preview or args.step_review):
+        parser.error("--show-shipment-number 需要指定 --row 并使用正式保存模式")
     if args.targoflex_preview and args.row is None:
         parser.error("--targoflex-preview 需要指定 --row")
     if args.goods_preview and args.row is None:
